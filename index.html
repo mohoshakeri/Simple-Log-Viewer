@@ -689,7 +689,7 @@
         </div>
         <div class="field">
           <label for="limit">تعداد نتیجه</label>
-          <input id="limit" type="number" min="1" max="500" value="200"/>
+          <input id="limit" type="number" min="1" max="500" value="50"/>
         </div>
         <div class="field">
           <label>سطح لاگ</label>
@@ -733,7 +733,13 @@
       pendingRequests: 0,
       searchRequestId: 0,
       apiTimeoutSeconds: 180,
+      currentOffset: 0,
+      lastSearchPayload: null,
+      loadingMore: false,
+      seenIds: new Set(),
     };
+    // Stores item data per DOM element for lazy detail rendering
+    const entryDataMap = new WeakMap();
     const levels = ["ERROR", "WARNING", "INFO", "DEBUG", "TEXT"];
     const els = {
       loginView: document.getElementById("loginView"),
@@ -887,27 +893,78 @@
       els.filesStat.textContent = stats.files ?? 0;
     }
 
-    function renderLogs(items) {
-      if (!items.length) {
-        els.results.innerHTML = `<div class="empty">نتیجه‌ای برای این فیلتر پیدا نشد.</div>`;
-        return;
+    function makeLogRow(item) {
+      const art = document.createElement("article");
+      art.className = "log-row";
+      art.dataset.file = item.file;
+      art.dataset.line = String(item.line);
+      art.tabIndex = 0;
+      art.setAttribute("role", "button");
+      // Store raw data — used lazily when <details> is opened
+      entryDataMap.set(art, item);
+      const preview = escapeHtml((item.message || item.raw || "").substring(0, 300));
+      art.innerHTML = `
+        <div class="log-head">
+          <span class="badge ${levelClass(item.level)}">${escapeHtml(item.level)}</span>
+          <span class="log-time">${escapeHtml(item.jalali || "-")} · ${escapeHtml(item.timestamp || "-")}</span>
+          <span class="log-file" title="${escapeHtml(item.file)}">${escapeHtml(item.file)}</span>
+          <span class="log-line">#${escapeHtml(String(item.line))}</span>
+        </div>
+        <div class="log-body">
+          <div class="message">${preview}</div>
+          <details class="log-details">
+            <summary>Detail</summary>
+            <pre class="lazy-pre"></pre>
+          </details>
+        </div>`;
+      // Lazy syntax highlighting — only runs when user actually opens the <details>
+      art.querySelector(".log-details").addEventListener("toggle", function onToggle() {
+        if (!this.open) return;
+        const pre = this.querySelector(".lazy-pre");
+        if (pre.dataset.done) return;
+        const data = entryDataMap.get(art);
+        if (data) {
+          if (data.meta && Object.keys(data.meta).length) {
+            pre.innerHTML = syntaxJson(data.meta);
+          } else {
+            pre.textContent = data.raw || "";
+          }
+        }
+        pre.dataset.done = "1";
+      }, { once: true });
+      return art;
+    }
+
+    function renderLogs(items, stats, append = false) {
+      // Remove existing load-more button so we can re-add it correctly
+      const existingLoadMore = els.results.querySelector(".load-more-wrap");
+      if (existingLoadMore) existingLoadMore.remove();
+
+      if (!append) {
+        if (!items.length) {
+          els.results.innerHTML = `<div class="empty">نتیجه‌ای برای این فیلتر پیدا نشد.</div>`;
+          return;
+        }
+        els.results.innerHTML = "";
       }
-      els.results.innerHTML = items.map((item) => `
-        <article class="log-row" data-file="${escapeHtml(item.file)}" data-line="${escapeHtml(item.line)}" tabindex="0" role="button">
-          <div class="log-head">
-            <span class="badge ${levelClass(item.level)}">${escapeHtml(item.level)}</span>
-            <span class="log-time">${escapeHtml(item.jalali || "-")} · ${escapeHtml(item.timestamp || "-")}</span>
-            <span class="log-file" title="${escapeHtml(item.file)}">${escapeHtml(item.file)}</span>
-            <span class="log-line">#${escapeHtml(item.line)}</span>
-          </div>
-          <div class="log-body">
-            <details>
-              <summary>Detail</summary>
-              <pre>${item.meta && Object.keys(item.meta).length ? syntaxJson(item.meta) : escapeHtml(item.raw)}</pre>
-            </details>
-          </div>
-        </article>
-      `).join("");
+
+      if (items.length) {
+        const frag = document.createDocumentFragment();
+        for (const item of items) frag.appendChild(makeLogRow(item));
+        els.results.appendChild(frag);
+      }
+
+      if (stats && stats.has_more) {
+        const wrap = document.createElement("div");
+        wrap.className = "load-more-wrap";
+        const btn = document.createElement("button");
+        btn.className = "btn btn-primary";
+        btn.style.cssText = "width:100%;margin-top:4px";
+        btn.textContent = "نمایش بیشتر...";
+        btn.addEventListener("click", () => loadMore().catch(() => null));
+        wrap.appendChild(btn);
+        els.results.appendChild(wrap);
+      }
     }
 
     function renderContextLines(lines) {
@@ -1145,14 +1202,19 @@
         els.results.innerHTML = `<div class="empty">حداقل یک فایل را انتخاب کنید.</div>`;
         return;
       }
+      state.currentOffset = 0;
+      state.seenIds = new Set();
+      state.lastSearchPayload = payload();
       const requestId = ++state.searchRequestId;
       setButtonLoading(els.searchBtn, true, "در حال جستجو...");
       renderLoading(els.results, "در حال جستجو در لاگ‌ها...", 280);
       try {
-        const data = await api("/api/logs", { method: "POST", body: JSON.stringify(payload()) });
+        const data = await api("/api/logs", { method: "POST", body: JSON.stringify(state.lastSearchPayload) });
         if (requestId !== state.searchRequestId) return;
         renderStats(data.stats);
-        renderLogs(data.items);
+        data.items.forEach((item) => state.seenIds.add(item.id));
+        renderLogs(data.items, data.stats, false);
+        state.currentOffset = data.items.length;
       } catch (error) {
         if (requestId === state.searchRequestId) {
           els.results.innerHTML = `<div class="empty">${escapeHtml(error.message)}</div>`;
@@ -1160,6 +1222,28 @@
         throw error;
       } finally {
         if (requestId === state.searchRequestId) setButtonLoading(els.searchBtn, false);
+      }
+    }
+
+    async function loadMore() {
+      if (!state.lastSearchPayload || state.loadingMore) return;
+      state.loadingMore = true;
+      const btn = els.results.querySelector(".load-more-wrap button");
+      if (btn) { btn.disabled = true; btn.textContent = "در حال دریافت..."; }
+      try {
+        const p = { ...state.lastSearchPayload, offset: state.currentOffset };
+        const data = await api("/api/logs", { method: "POST", body: JSON.stringify(p) });
+        renderStats(data.stats);
+        // Deduplicate: timestamp ties across page boundaries can cause 1-2 overlaps
+        const fresh = data.items.filter((item) => !state.seenIds.has(item.id));
+        fresh.forEach((item) => state.seenIds.add(item.id));
+        renderLogs(fresh, data.stats, true);
+        state.currentOffset += data.items.length;
+      } catch (error) {
+        if (btn) { btn.disabled = false; btn.textContent = "نمایش بیشتر..."; }
+        throw error;
+      } finally {
+        state.loadingMore = false;
       }
     }
 
@@ -1194,7 +1278,7 @@
         els.streamBtn.setAttribute("aria-busy", "false");
         const data = JSON.parse(event.data);
         renderStats(data.stats);
-        renderLogs(data.items);
+        renderLogs(data.items, data.stats, false);
       });
       state.stream.onerror = () => stopStream();
     }

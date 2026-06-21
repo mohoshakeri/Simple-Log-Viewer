@@ -85,7 +85,7 @@ class LogParsingTestCase(unittest.TestCase):
         self.assertEqual(1, len(entries))
         self.assertEqual("boom happened", entries[0].message)
         self.assertEqual(2, entries[0].line_number)
-        self.assertEqual({"scanned": 3, "matched": 1, "returned": 1, "files": 1}, stats)
+        self.assertEqual({"scanned": 3, "matched": 1, "returned": 1, "has_more": False, "offset": 0, "files": 1}, stats)
 
     def test_iter_recent_lines_uses_real_file_line_numbers(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -94,7 +94,7 @@ class LogParsingTestCase(unittest.TestCase):
 
             lines = list(iter_recent_lines(log_path, 3))
 
-        self.assertEqual([(8, "line 8"), (9, "line 9"), (10, "line 10")], lines)
+        self.assertEqual([(10, "line 10"), (9, "line 9"), (8, "line 8")], lines)
 
     def test_read_log_context_returns_lines_around_target(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

@@ -1,9 +1,12 @@
 import json
+import os
 import re
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Generator
 
 from utils.config import (
     DATA_DIR,
@@ -22,6 +25,14 @@ LEVEL_RE: re.Pattern[str] = re.compile(r"\b(CRITICAL|FATAL|ERROR|WARNING|WARN|IN
 NGINX_RE: re.Pattern[str] = re.compile(r"\[(?P<date>\d{1,2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2} [+-]\d{4})\]")
 ISO_RE: re.Pattern[str] = re.compile(r"\d{4}-\d{2}-\d{2}[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?")
 ALLOWED_LEVELS: set[str] = {"CRITICAL", "FATAL", "ERROR", "WARNING", "INFO", "DEBUG", "TRACE", "TEXT"}
+
+_FILES_CACHE_TTL = 10.0
+_READ_CHUNK = 1024 * 1024  # 1 MB — fewer syscalls than 64 KB
+
+# Module-level caches
+_files_cache: tuple[float, list["LogFile"]] | None = None
+# key: path_str → (st_mtime, st_size, line_count)
+_line_count_cache: dict[str, tuple[float, int, int]] = {}
 
 
 @dataclass
@@ -46,6 +57,11 @@ class LogEntry:
 
 # ---------- File Discovery ----------
 def list_log_files() -> list[LogFile]:
+    global _files_cache
+    now = time.monotonic()
+    if _files_cache is not None and now - _files_cache[0] < _FILES_CACHE_TTL:
+        return _files_cache[1]
+
     DATA_DIR.mkdir(exist_ok=True)
     files: list[LogFile] = []
     for path in DATA_DIR.rglob("*"):
@@ -64,7 +80,9 @@ def list_log_files() -> list[LogFile]:
                 modified_at=datetime.fromtimestamp(stat.st_mtime),
             )
         )
-    return sorted(files, key=lambda item: item.key)
+    result = sorted(files, key=lambda f: f.key)
+    _files_cache = (now, result)
+    return result
 
 
 def resolve_log_file(key: str) -> Path:
@@ -130,18 +148,20 @@ def parse_line(file_key: str, line_number: int, raw: str) -> LogEntry:
     meta: dict[str, Any] = {}
     message = trimmed
 
-    try:
-        loaded = json.loads(trimmed)
-        if isinstance(loaded, dict):
-            parsed_json = loaded
-            meta = loaded
-            message_value = loaded.get("message") or loaded.get("msg")
-            extra = loaded.get("extra") if isinstance(loaded.get("extra"), dict) else {}
-            if not message_value and extra:
-                message_value = extra.get("message")
-            message = str(message_value) if message_value else json.dumps(loaded, ensure_ascii=False)
-    except json.JSONDecodeError:
-        pass
+    # Only attempt JSON parse when line actually looks like a JSON object
+    if trimmed.startswith("{"):
+        try:
+            loaded = json.loads(trimmed)
+            if isinstance(loaded, dict):
+                parsed_json = loaded
+                meta = loaded
+                message_value = loaded.get("message") or loaded.get("msg")
+                extra = loaded.get("extra") if isinstance(loaded.get("extra"), dict) else {}
+                if not message_value and extra:
+                    message_value = extra.get("message")
+                message = str(message_value) if message_value else json.dumps(loaded, ensure_ascii=False)
+        except json.JSONDecodeError:
+            pass
 
     timestamp = parse_timestamp(trimmed, parsed_json)
     level = detect_level(trimmed, parsed_json)
@@ -157,42 +177,69 @@ def parse_line(file_key: str, line_number: int, raw: str) -> LogEntry:
     )
 
 
+# ---------- File Reading ----------
 def count_file_lines(path: Path) -> int:
-    line_count = 0
-    last_byte = b""
-    with path.open("rb") as handle:
+    """Count total lines; result is cached by (mtime, size) so re-reads only happen when the file changes."""
+    stat = path.stat()
+    if stat.st_size == 0:
+        return 0
+    key = str(path)
+    entry = _line_count_cache.get(key)
+    if entry is not None:
+        mtime, size, count = entry
+        if mtime == stat.st_mtime and size == stat.st_size:
+            return count
+
+    nl_count = 0
+    last_byte = b"\n"
+    with path.open("rb") as f:
         while True:
-            chunk = handle.read(64 * 1024)
+            chunk = f.read(_READ_CHUNK)
             if not chunk:
                 break
-            line_count += chunk.count(b"\n")
+            nl_count += chunk.count(b"\n")
             last_byte = chunk[-1:]
-    if path.stat().st_size and last_byte != b"\n":
-        line_count += 1
-    return line_count
+
+    total = nl_count + (0 if last_byte == b"\n" else 1)
+    _line_count_cache[key] = (stat.st_mtime, stat.st_size, total)
+    return total
 
 
-def iter_recent_lines(path: Path, max_lines: int) -> Iterable[tuple[int, str]]:
-    chunk_size = 64 * 1024
+def _read_tail_bytes(path: Path, lines_from_end: int) -> tuple[bytes, int]:
+    """Return (raw_bytes_of_tail, position_in_file) for the last lines_from_end lines."""
+    chunks: list[bytes] = []
+    nl_count = 0
+    with path.open("rb") as f:
+        f.seek(0, 2)
+        pos = f.tell()
+        while pos > 0 and nl_count <= lines_from_end:
+            rs = min(_READ_CHUNK, pos)
+            pos -= rs
+            f.seek(pos)
+            chunk = f.read(rs)
+            chunks.append(chunk)
+            nl_count += chunk.count(b"\n")
+    return b"".join(reversed(chunks)), pos
+
+
+def iter_recent_lines(path: Path, max_lines: int) -> Generator[tuple[int, str], None, None]:
+    """Yield (absolute_line_number, text) for the last max_lines lines, newest-first.
+
+    Newest-first ordering lets search_logs stop as soon as it has enough matches
+    instead of always scanning the full max_lines window.
+    """
     total_lines = count_file_lines(path)
-    data = bytearray()
-    newline_count = 0
-    with path.open("rb") as handle:
-        handle.seek(0, 2)
-        position = handle.tell()
-        while position > 0 and newline_count <= max_lines:
-            read_size = min(chunk_size, position)
-            position -= read_size
-            handle.seek(position)
-            chunk = handle.read(read_size)
-            data[:0] = chunk
-            newline_count += chunk.count(b"\n")
+    if total_lines == 0:
+        return
 
-    decoded = bytes(data).decode("utf-8", errors="replace").splitlines()
-    lines = decoded[-max_lines:]
-    start_line = max(1, total_lines - len(lines) + 1)
-    for index, line in enumerate(lines, start=start_line):
-        yield index, line
+    tail, _ = _read_tail_bytes(path, max_lines)
+    lines = tail.decode("utf-8", errors="replace").splitlines()
+    lines = lines[-max_lines:]
+    n = len(lines)
+    first_line_num = max(1, total_lines - n + 1)
+
+    for i in range(n - 1, -1, -1):
+        yield first_line_num + i, lines[i]
 
 
 def read_log_context(file_key: str, line_number: int, context_lines: int = LOG_CONTEXT_LINES) -> dict[str, Any]:
@@ -204,21 +251,37 @@ def read_log_context(file_key: str, line_number: int, context_lines: int = LOG_C
     before = max(0, context_lines)
     start_line = max(1, target_line - before)
     end_line = min(total_lines, target_line + before)
-    lines: list[dict[str, Any]] = []
 
-    with path.open("r", encoding="utf-8", errors="replace") as handle:
-        for current_line, raw in enumerate(handle, start=1):
-            if current_line < start_line:
+    lines_needed_from_end = total_lines - start_line + 1
+    lines_out: list[dict[str, Any]] = []
+
+    if lines_needed_from_end <= total_lines // 2 + 1:
+        # Target is in the second half — read backward (fast for recent logs)
+        tail, _ = _read_tail_bytes(path, lines_needed_from_end)
+        all_lines = tail.decode("utf-8", errors="replace").splitlines()
+        tail_start = max(1, total_lines - len(all_lines) + 1)
+        for i, raw in enumerate(all_lines):
+            ln = tail_start + i
+            if ln < start_line:
                 continue
-            if current_line > end_line:
+            if ln > end_line:
                 break
-            lines.append(
-                {
-                    "line": current_line,
-                    "raw": raw.rstrip("\n")[:MAX_LINE_LENGTH],
-                    "target": current_line == target_line,
-                }
-            )
+            lines_out.append({"line": ln, "raw": raw[:MAX_LINE_LENGTH], "target": ln == target_line})
+    else:
+        # Target is in the first half — read forward (avoids reading whole file backward)
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            for current_line, raw in enumerate(handle, start=1):
+                if current_line < start_line:
+                    continue
+                if current_line > end_line:
+                    break
+                lines_out.append(
+                    {
+                        "line": current_line,
+                        "raw": raw.rstrip("\n")[:MAX_LINE_LENGTH],
+                        "target": current_line == target_line,
+                    }
+                )
 
     return {
         "file": file_key,
@@ -227,11 +290,49 @@ def read_log_context(file_key: str, line_number: int, context_lines: int = LOG_C
         "start_line": start_line,
         "end_line": end_line,
         "total_lines": total_lines,
-        "lines": lines,
+        "lines": lines_out,
     }
 
 
 # ---------- Query Engine ----------
+def _search_file(
+    item: LogFile,
+    needles: list[str],
+    level_set: set[str],
+    start_at: datetime | None,
+    end_at: datetime | None,
+    limit: int,
+) -> tuple[list[LogEntry], int, bool]:
+    """Search a single file; returns (matched_entries_newest_first, lines_scanned, hit_limit)."""
+    file_key_lower = item.key.casefold()
+    entries: list[LogEntry] = []
+    scanned = 0
+
+    for line_number, line in iter_recent_lines(item.path, MAX_SCAN_LINES):
+        scanned += 1
+
+        # Cheap text pre-filter before expensive parse
+        if needles:
+            hay = line.casefold()
+            if not all(n in hay or n in file_key_lower for n in needles):
+                continue
+
+        entry = parse_line(item.key, line_number, line)
+
+        if level_set and entry.level not in level_set:
+            continue
+        if start_at and (not entry.timestamp or entry.timestamp < start_at):
+            continue
+        if end_at and (not entry.timestamp or entry.timestamp > end_at):
+            continue
+
+        entries.append(entry)
+        if len(entries) >= limit:
+            return entries, scanned, True  # hit limit — there may be more
+
+    return entries, scanned, False
+
+
 def search_logs(
     files: list[str] | None = None,
     query: str = "",
@@ -240,6 +341,7 @@ def search_logs(
     end_at: datetime | None = None,
     recent_minutes: int | None = None,
     limit: int = MAX_RESULTS,
+    offset: int = 0,
 ) -> tuple[list[LogEntry], dict]:
     allowed_files = {item.key: item for item in list_log_files()}
     selected_keys = (files or list(allowed_files.keys()))[:MAX_SELECTED_FILES]
@@ -250,27 +352,43 @@ def search_logs(
         start_at = datetime.utcnow() - timedelta(minutes=recent_minutes)
         end_at = None
 
-    entries: list[LogEntry] = []
-    scanned = 0
-    for item in selected:
-        for line_number, line in iter_recent_lines(item.path, MAX_SCAN_LINES):
-            scanned += 1
-            entry = parse_line(item.key, line_number, line)
-            if level_set and entry.level not in level_set:
-                continue
-            if start_at and (not entry.timestamp or entry.timestamp < start_at):
-                continue
-            if end_at and (not entry.timestamp or entry.timestamp > end_at):
-                continue
-            haystack = "{} {}".format(entry.raw, entry.file).casefold()
-            if needles and not all(needle in haystack for needle in needles):
-                continue
-            entries.append(entry)
+    effective_limit = max(1, min(limit, MAX_RESULTS))
+    safe_offset = max(0, min(offset, MAX_RESULTS))
+    # Per-file collection limit: need offset+limit entries to correctly paginate after merge-sort
+    fetch_limit = min(safe_offset + effective_limit, MAX_RESULTS)
 
-    entries.sort(key=lambda item: item.timestamp or datetime.min, reverse=True)
-    limited = entries[: max(1, min(limit, MAX_RESULTS))]
-    stats = {"scanned": scanned, "matched": len(entries), "returned": len(limited), "files": len(selected)}
-    return limited, stats
+    all_entries: list[LogEntry] = []
+    total_scanned = 0
+    any_hit_limit = False
+
+    workers = min(8, len(selected)) if selected else 1
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_search_file, item, needles, level_set, start_at, end_at, fetch_limit): item
+            for item in selected
+        }
+        for future in as_completed(futures):
+            file_entries, scanned, hit_limit = future.result()
+            all_entries.extend(file_entries)
+            total_scanned += scanned
+            if hit_limit:
+                any_hit_limit = True
+
+    # Stable sort: timestamp desc, then file+line desc as tiebreaker so pagination is consistent
+    all_entries.sort(key=lambda e: (e.timestamp or datetime.min, e.file, e.line_number), reverse=True)
+    page = all_entries[safe_offset : safe_offset + effective_limit]
+    # has_more: either a file was cut short OR we have more entries beyond the current page
+    has_more = any_hit_limit or len(all_entries) > safe_offset + effective_limit
+
+    stats = {
+        "scanned": total_scanned,
+        "matched": len(all_entries),
+        "returned": len(page),
+        "has_more": has_more,
+        "offset": safe_offset,
+        "files": len(selected),
+    }
+    return page, stats
 
 
 def serialize_file(item: LogFile) -> dict:
@@ -290,6 +408,7 @@ def serialize_entry(entry: LogEntry) -> dict:
         "timestamp": entry.timestamp.isoformat(timespec="seconds") if entry.timestamp else None,
         "jalali": format_jalali(entry.timestamp),
         "level": entry.level,
+        "message": entry.message,
         "raw": entry.raw,
         "meta": entry.meta,
     }

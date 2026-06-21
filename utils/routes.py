@@ -48,7 +48,8 @@ class SearchPayload(BaseModel):
     start_gregorian: str = Field(default="", max_length=32)
     end_gregorian: str = Field(default="", max_length=32)
     recent_minutes: int | None = Field(default=None, ge=1, le=10080)
-    limit: int = Field(default=200, ge=1, le=MAX_RESULTS)
+    limit: int = Field(default=50, ge=1, le=MAX_RESULTS)
+    offset: int = Field(default=0, ge=0, le=MAX_RESULTS)
 
 
 def parse_gregorian_datetime(value: str) -> datetime | None:
@@ -123,7 +124,8 @@ async def logs(payload: SearchPayload, username: str = Depends(require_user)) ->
     end_at = parse_gregorian_datetime(payload.end_gregorian) or parse_jalali_datetime(
         payload.end_jalali, end_of_day=True
     )
-    entries, stats = search_logs(
+    entries, stats = await asyncio.to_thread(
+        search_logs,
         files=payload.files,
         query=payload.query,
         levels=payload.levels,
@@ -131,6 +133,7 @@ async def logs(payload: SearchPayload, username: str = Depends(require_user)) ->
         end_at=end_at,
         recent_minutes=payload.recent_minutes,
         limit=payload.limit,
+        offset=payload.offset,
     )
     return JSONResponse({"items": [serialize_entry(item) for item in entries], "stats": stats})
 
@@ -143,7 +146,8 @@ async def log_context(
 ) -> JSONResponse:
     del username
     try:
-        return JSONResponse(read_log_context(file, line))
+        result = await asyncio.to_thread(read_log_context, file, line)
+        return JSONResponse(result)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Log file not found.") from exc
 
@@ -171,7 +175,8 @@ async def stream(
                 break
             start_at = parse_gregorian_datetime(start_gregorian) or parse_jalali_datetime(start_jalali)
             end_at = parse_gregorian_datetime(end_gregorian) or parse_jalali_datetime(end_jalali, end_of_day=True)
-            entries, stats = search_logs(
+            entries, stats = await asyncio.to_thread(
+                search_logs,
                 files=files,
                 query=query,
                 levels=levels,
